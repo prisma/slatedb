@@ -129,6 +129,7 @@ impl CompactorStateWriter {
     ///
     /// ## Returns
     /// - A new writer seeded with dirty manifest/compactions and finished compactions trimmed.
+    #[cfg(test)]
     pub(crate) async fn new(
         manifest_store: Arc<ManifestStore>,
         compactions_store: Arc<CompactionsStore>,
@@ -136,6 +137,30 @@ impl CompactorStateWriter {
         options: &CompactorOptions,
         rand: Arc<DbRand>,
         expected_epoch: Option<u64>,
+    ) -> Result<Self, SlateDBError> {
+        Self::new_for_writer(
+            manifest_store,
+            compactions_store,
+            system_clock,
+            options,
+            rand,
+            expected_epoch,
+            None,
+        )
+        .await
+    }
+
+    /// `new` inside a writer's `Db::build`: `writer_epoch` is the epoch that build's writer fence
+    /// claimed, and the compactor's epoch claim refuses a manifest carrying another
+    /// (`FenceableManifest::init_compactor_for`).
+    pub(crate) async fn new_for_writer(
+        manifest_store: Arc<ManifestStore>,
+        compactions_store: Arc<CompactionsStore>,
+        system_clock: Arc<dyn SystemClock>,
+        options: &CompactorOptions,
+        rand: Arc<DbRand>,
+        expected_epoch: Option<u64>,
+        writer_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
         let stored_manifest =
             StoredManifest::load(manifest_store.clone(), system_clock.clone()).await?;
@@ -145,6 +170,7 @@ impl CompactorStateWriter {
             system_clock.clone(),
             options,
             expected_epoch,
+            writer_epoch,
         )
         .await?;
         let dirty_manifest = manifest.prepare_dirty()?;
@@ -186,12 +212,14 @@ impl CompactorStateWriter {
         system_clock: Arc<dyn SystemClock>,
         options: &CompactorOptions,
         expected_epoch: Option<u64>,
+        writer_epoch: Option<u64>,
     ) -> Result<(FenceableManifest, FenceableCompactions), SlateDBError> {
-        let fenceable_manifest = FenceableManifest::init_compactor(
+        let fenceable_manifest = FenceableManifest::init_compactor_for(
             stored_manifest,
             options.manifest_update_timeout,
             system_clock.clone(),
             expected_epoch,
+            writer_epoch,
         )
         .await?;
         let stored_compactions =
@@ -418,6 +446,74 @@ mod tests {
 
         let compactions_result = first_writer.compactions.refresh().await;
         assert!(matches!(compactions_result, Err(SlateDBError::Fenced)));
+    }
+
+    /// A superseded opener's compactor does not fence the winner's (A120). Opener A's writer
+    /// fences; opener B's writer then fences and B's compactor starts; then A's compactor starts
+    /// inside A's build (`new_for_writer` with A's writer epoch). Its epoch claim is refused as
+    /// fenced, because the manifest now carries B's writer epoch, and B's compactor keeps its
+    /// epoch: its next write lands. Without the check, A's compactor claims above B's and B's next
+    /// write is refused, which closes B's database.
+    #[tokio::test]
+    async fn test_a_superseded_writers_compactor_does_not_fence_the_winners() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let manifest_store = Arc::new(ManifestStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&object_store),
+        ));
+        let compactions_store = Arc::new(CompactionsStore::new(
+            &Path::from(ROOT),
+            Arc::clone(&object_store),
+        ));
+        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let options = CompactorOptions::default();
+        let rand = Arc::new(DbRand::new(7));
+        StoredManifest::create_new_db(manifest_store.clone(), ManifestCore::new(), clock.clone())
+            .await
+            .unwrap();
+        let fence_writer = || {
+            let (store, clock) = (manifest_store.clone(), clock.clone());
+            let timeout = options.manifest_update_timeout;
+            async move {
+                let loaded = StoredManifest::load(store, clock.clone()).await.unwrap();
+                FenceableManifest::init_writer(loaded, timeout, clock, None)
+                    .await
+                    .unwrap()
+            }
+        };
+        let a_writer = fence_writer().await;
+        let _b_writer = fence_writer().await;
+        let mut b_compactor = CompactorStateWriter::new(
+            manifest_store.clone(),
+            compactions_store.clone(),
+            clock.clone(),
+            &options,
+            Arc::clone(&rand),
+            None,
+        )
+        .await
+        .unwrap();
+        let a_compactor = CompactorStateWriter::new_for_writer(
+            manifest_store.clone(),
+            compactions_store.clone(),
+            clock.clone(),
+            &options,
+            rand,
+            None,
+            Some(a_writer.local_epoch()),
+        )
+        .await;
+        assert!(
+            matches!(a_compactor, Err(SlateDBError::Fenced)),
+            "the superseded writer's compactor claim: {:?}",
+            a_compactor.as_ref().err()
+        );
+        let b_write = b_compactor.write_compactions_safely().await;
+        assert!(
+            b_write.is_ok(),
+            "the winner's compactor keeps its epoch: {:?}",
+            b_write.err()
+        );
     }
 
     #[test]

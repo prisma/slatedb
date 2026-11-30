@@ -815,6 +815,9 @@ impl<P: Into<Path>> DbBuilder<P> {
                 TableStoreKind::Compactor,
                 self.block_cache_policy.clone(),
             ));
+            // The compactor's epoch claim refuses a manifest whose writer epoch is not this
+            // build's: a newer opener fenced this one (A120).
+            builder = builder.with_writer_epoch(manifest.local_epoch());
             let compactor_handlers = builder
                 .build_handler(
                     compactor_table_store,
@@ -1274,6 +1277,9 @@ pub struct CompactorBuilder<P: Into<Path>> {
     sst_block_alignment: bool,
     #[cfg(feature = "compaction_filters")]
     compaction_filter_supplier: Option<Arc<dyn CompactionFilterSupplier>>,
+    /// The epoch the writer's fence claimed, when `Db::build` starts this compactor: its epoch
+    /// claim refuses a manifest carrying another writer epoch.
+    writer_epoch: Option<u64>,
 }
 
 #[allow(unused)]
@@ -1298,6 +1304,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             sst_block_alignment: false,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
+            writer_epoch: None,
         }
     }
 
@@ -1321,7 +1328,14 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             sst_block_alignment: self.sst_block_alignment,
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
+            writer_epoch: self.writer_epoch,
         }
+    }
+
+    /// The compactor starts inside a writer's build whose fence claimed `epoch`.
+    pub(crate) fn with_writer_epoch(mut self, epoch: u64) -> Self {
+        self.writer_epoch = Some(epoch);
+        self
     }
 
     /// Sets the tokio handle to use for background tasks.
@@ -1540,6 +1554,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             self.system_clock.clone(),
             recorder.clone(),
             self.expected_epoch,
+            self.writer_epoch,
         )
         .await?;
         let worker = options.worker.clone().map(|worker_options| {

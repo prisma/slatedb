@@ -307,11 +307,33 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
     /// - Propagates any other [`TransactionalObjectError`] from refresh/update
     ///   operations.
     pub async fn init(
+        delegate: SimpleTransactionalObject<T, MonotonicId>,
+        object_update_timeout: Duration,
+        system_clock: Arc<dyn SystemClock>,
+        get_epoch: fn(&T) -> u64,
+        set_epoch: fn(&mut T, u64),
+    ) -> Result<Self, TransactionalObjectError> {
+        Self::init_admitting(
+            delegate,
+            object_update_timeout,
+            system_clock,
+            get_epoch,
+            set_epoch,
+            &|_| true,
+        )
+        .await
+    }
+
+    /// `init`, claiming only while `admit` holds for the object it would claim on: checked before
+    /// every attempt, so a version written since a conflict is checked again. An object `admit`
+    /// refuses fails the claim as [`TransactionalObjectError::Fenced`], with nothing written.
+    pub async fn init_admitting(
         mut delegate: SimpleTransactionalObject<T, MonotonicId>,
         object_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
         get_epoch: fn(&T) -> u64,
         set_epoch: fn(&mut T, u64),
+        admit: &(dyn Fn(&T) -> bool + Send + Sync),
     ) -> Result<Self, TransactionalObjectError> {
         utils::timeout(
             system_clock.clone(),
@@ -322,6 +344,9 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
             async {
                 let mut conflicts = 0usize;
                 loop {
+                    if !admit(delegate.object()) {
+                        return Err(TransactionalObjectError::Fenced);
+                    }
                     let local_epoch = get_epoch(delegate.object()) + 1;
                     let mut new_val = delegate.object().clone();
                     set_epoch(&mut new_val, local_epoch);
@@ -387,6 +412,31 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
     /// - Propagates any other [`TransactionalObjectError`] from refresh/update
     ///   operations.
     pub async fn init_with_epoch(
+        delegate: SimpleTransactionalObject<T, MonotonicId>,
+        object_update_timeout: Duration,
+        system_clock: Arc<dyn SystemClock>,
+        epoch: u64,
+        exact_epoch: bool,
+        get_epoch: fn(&T) -> u64,
+        set_epoch: fn(&mut T, u64),
+    ) -> Result<Self, TransactionalObjectError> {
+        Self::init_with_epoch_admitting(
+            delegate,
+            object_update_timeout,
+            system_clock,
+            epoch,
+            exact_epoch,
+            get_epoch,
+            set_epoch,
+            &|_| true,
+        )
+        .await
+    }
+
+    /// `init_with_epoch`, claiming only while `admit` holds for the object it would claim on (see
+    /// [`init_admitting`](Self::init_admitting)).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn init_with_epoch_admitting(
         mut delegate: SimpleTransactionalObject<T, MonotonicId>,
         object_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
@@ -394,6 +444,7 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
         exact_epoch: bool,
         get_epoch: fn(&T) -> u64,
         set_epoch: fn(&mut T, u64),
+        admit: &(dyn Fn(&T) -> bool + Send + Sync),
     ) -> Result<Self, TransactionalObjectError> {
         utils::timeout(
             system_clock.clone(),
@@ -404,6 +455,9 @@ impl<T: Clone + Send + Sync> FenceableTransactionalObject<T, MonotonicId> {
             async {
                 let mut conflicts = 0usize;
                 loop {
+                    if !admit(delegate.object()) {
+                        return Err(TransactionalObjectError::Fenced);
+                    }
                     let stored_epoch = get_epoch(delegate.object());
                     if epoch <= stored_epoch
                         || (exact_epoch && stored_epoch.checked_add(1) != Some(epoch))

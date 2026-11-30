@@ -46,16 +46,42 @@ impl FenceableManifest {
             expected_epoch,
             |m: &Manifest| m.writer_epoch,
             |m: &mut Manifest, e: u64| m.writer_epoch = e,
+            &|_| true,
         )
         .await
     }
 
+    /// The compactor's epoch claim. Started inside a writer's `Db::build` (`writer_epoch`, the
+    /// epoch that build's writer fence claimed), it claims only on a manifest that still carries
+    /// that writer epoch: a newer writer's fence (another opener, which also claims the compactor)
+    /// fails this build's claim as fenced instead of fencing the winner's compactor, which would
+    /// close the winner's database. A standalone compactor (`None`) claims as before.
+    #[cfg(test)]
     pub(crate) async fn init_compactor(
         stored_manifest: StoredManifest,
         manifest_update_timeout: Duration,
         system_clock: Arc<dyn SystemClock>,
         expected_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
+        Self::init_compactor_for(
+            stored_manifest,
+            manifest_update_timeout,
+            system_clock,
+            expected_epoch,
+            None,
+        )
+        .await
+    }
+
+    /// `init_compactor` inside a writer's build (`writer_epoch`; see `init_compactor`'s doc).
+    pub(crate) async fn init_compactor_for(
+        stored_manifest: StoredManifest,
+        manifest_update_timeout: Duration,
+        system_clock: Arc<dyn SystemClock>,
+        expected_epoch: Option<u64>,
+        writer_epoch: Option<u64>,
+    ) -> Result<Self, SlateDBError> {
+        let admit = move |m: &Manifest| writer_epoch.is_none_or(|w| m.writer_epoch == w);
         Self::init(
             stored_manifest,
             manifest_update_timeout,
@@ -63,6 +89,7 @@ impl FenceableManifest {
             expected_epoch,
             |m: &Manifest| m.compactor_epoch,
             |m: &mut Manifest, e: u64| m.compactor_epoch = e,
+            &admit,
         )
         .await
     }
@@ -75,6 +102,7 @@ impl FenceableManifest {
         expected_epoch: Option<u64>,
         get_epoch: fn(&Manifest) -> u64,
         set_epoch: fn(&mut Manifest, u64),
+        admit: &(dyn Fn(&Manifest) -> bool + Send + Sync),
     ) -> Result<Self, SlateDBError> {
         let clock = system_clock.clone();
         let inner = match expected_epoch {
@@ -82,7 +110,7 @@ impl FenceableManifest {
                 let epoch = expected_epoch
                     .checked_add(1)
                     .ok_or(SlateDBError::InvalidTransactionalObjectState)?;
-                FenceableTransactionalObject::init_with_epoch(
+                FenceableTransactionalObject::init_with_epoch_admitting(
                     stored_manifest.inner,
                     manifest_update_timeout,
                     system_clock,
@@ -90,16 +118,18 @@ impl FenceableManifest {
                     true,
                     get_epoch,
                     set_epoch,
+                    admit,
                 )
                 .await?
             }
             None => {
-                FenceableTransactionalObject::init(
+                FenceableTransactionalObject::init_admitting(
                     stored_manifest.inner,
                     manifest_update_timeout,
                     system_clock,
                     get_epoch,
                     set_epoch,
+                    admit,
                 )
                 .await?
             }
