@@ -151,7 +151,7 @@ use crate::garbage_collector::GC_TASK_NAME;
 use crate::garbage_collector::{GarbageCollector, GcFilter};
 use crate::instrumented_object_store::{InstrumentedObjectStore, ObjectStoreComponent};
 use crate::manifest::store::{ManifestStore, StoredManifest};
-use crate::manifest::ManifestCore;
+use crate::manifest::{Manifest, ManifestCore};
 use crate::memtable_flusher::MemtableFlusher;
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
@@ -171,6 +171,7 @@ use slatedb_common::metrics::MetricsRecorder;
 use slatedb_common::metrics::MetricsRecorderHelper;
 use slatedb_common::metrics::NoopMetricsRecorder;
 use slatedb_common::DbRand;
+use slatedb_txn_obj::DirtyObject;
 use uuid::Uuid;
 
 /// A builder for creating a new Db instance.
@@ -818,6 +819,9 @@ impl<P: Into<Path>> DbBuilder<P> {
             // The compactor's epoch claim refuses a manifest whose writer epoch is not this
             // build's: a newer opener fenced this one (A120).
             builder = builder.with_writer_epoch(manifest.local_epoch());
+            // The compactor's epoch claim starts from the writer's manifest, just fenced, instead
+            // of a reload (patch 14 C3): the claim is conditional on that version.
+            builder = builder.with_known_manifest(manifest.prepare_dirty()?);
             let compactor_handlers = builder
                 .build_handler(
                     compactor_table_store,
@@ -1280,6 +1284,9 @@ pub struct CompactorBuilder<P: Into<Path>> {
     /// The epoch the writer's fence claimed, when `Db::build` starts this compactor: its epoch
     /// claim refuses a manifest carrying another writer epoch.
     writer_epoch: Option<u64>,
+    /// The writer's manifest, just fenced, which `Db::build` hands its compactor instead of a
+    /// reload (`CompactorEventHandler::new`).
+    known_manifest: Option<DirtyObject<Manifest>>,
 }
 
 #[allow(unused)]
@@ -1305,6 +1312,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: None,
             writer_epoch: None,
+            known_manifest: None,
         }
     }
 
@@ -1329,12 +1337,19 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             #[cfg(feature = "compaction_filters")]
             compaction_filter_supplier: self.compaction_filter_supplier,
             writer_epoch: self.writer_epoch,
+            known_manifest: self.known_manifest,
         }
     }
 
     /// The compactor starts inside a writer's build whose fence claimed `epoch`.
     pub(crate) fn with_writer_epoch(mut self, epoch: u64) -> Self {
         self.writer_epoch = Some(epoch);
+        self
+    }
+
+    /// The compactor starts from `manifest` (the writer's, just fenced) instead of reloading it.
+    pub(crate) fn with_known_manifest(mut self, manifest: DirtyObject<Manifest>) -> Self {
+        self.known_manifest = Some(manifest);
         self
     }
 
@@ -1555,6 +1570,7 @@ impl<P: Into<Path>> CompactorBuilder<P> {
             recorder.clone(),
             self.expected_epoch,
             self.writer_epoch,
+            self.known_manifest,
         )
         .await?;
         let worker = options.worker.clone().map(|worker_options| {
@@ -3239,5 +3255,38 @@ mod tests {
 
         compactor.stop().await.expect("failed to stop compactor");
         db.close().await.expect("failed to close db");
+    }
+
+    /// A database's build hands its compactor the manifest the writer just fenced (patch 14 C3):
+    /// between the writer's epoch write (the second manifest version) and the compactor's (the
+    /// third), the build reads no manifest version.
+    #[tokio::test]
+    async fn test_build_starts_its_compactor_from_the_writers_fenced_manifest() {
+        let recording = Arc::new(crate::test_utils::RecordingObjectStore::new(Arc::new(
+            InMemory::new(),
+        )));
+        let store: Arc<dyn ObjectStore> = recording.clone();
+        let db = crate::Db::builder("/c3", store)
+            .build()
+            .await
+            .expect("the db opens");
+        let calls = recording.gets_and_puts();
+        let manifest_puts: Vec<usize> = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, (op, path))| *op == "put" && path.contains("manifest/"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(manifest_puts.len() >= 3, "manifest writes: {calls:?}");
+        let read: Vec<&String> = calls[manifest_puts[1]..manifest_puts[2]]
+            .iter()
+            .filter(|(op, path)| *op == "get" && path.contains("manifest/"))
+            .map(|(_, path)| path)
+            .collect();
+        assert!(
+            read.is_empty(),
+            "the build read {read:?} between the writer's epoch write and the compactor's"
+        );
+        db.close().await.expect("the db closes");
     }
 }

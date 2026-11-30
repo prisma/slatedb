@@ -316,6 +316,23 @@ impl StoredManifest {
         Ok(Some(Self::new(inner, clock)))
     }
 
+    /// The manifest `dirty` names (its version id and value), known to this process without a read:
+    /// the writer's, just fenced (`Db::build` hands it to its compactor). Its next update is
+    /// conditional on that id, so a manifest written since makes it conflict and refresh.
+    pub(crate) fn from_known(
+        store: Arc<ManifestStore>,
+        dirty: DirtyObject<Manifest>,
+        clock: Arc<dyn SystemClock>,
+    ) -> Self {
+        let inner = SimpleTransactionalObject::<Manifest>::from_known(
+            Arc::clone(&store.inner)
+                as Arc<dyn TransactionalStorageProtocol<Manifest, MonotonicId>>,
+            dirty.id,
+            dirty.value,
+        );
+        Self::new(inner, clock)
+    }
+
     /// Load the current manifest from the supplied manifest store. If successful,
     /// this method returns a [`Result`] with an instance of [`StoredManifest`].
     /// If no manifests could be found, the error [`LatestTransactionalObjectVersionMissing`] is returned.

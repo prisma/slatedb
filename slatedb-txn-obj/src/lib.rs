@@ -599,6 +599,22 @@ impl<T: Clone, Id> SimpleTransactionalObject<T, Id> {
         }))
     }
 
+    /// The object stored at `id` with `value`, known to this caller without a read (it wrote or
+    /// read that version moments ago). Its next update is conditional on `id`, so a version written
+    /// since makes that update conflict and the caller refresh, as after a load.
+    pub fn from_known(
+        store: Arc<dyn TransactionalStorageProtocol<T, Id>>,
+        id: Id,
+        value: T,
+    ) -> SimpleTransactionalObject<T, Id> {
+        SimpleTransactionalObject {
+            id,
+            object: value,
+            ops: store,
+            invariants: Vec::new(),
+        }
+    }
+
     /// Load the current object using the supplied `TransactionalStorageProtocol`. If successful,
     /// this method returns a [`Result`] with an instance of [`SimpleTransactionalObject`].
     /// If no objects could be found, the error [`LatestRecordMissing`] is returned.

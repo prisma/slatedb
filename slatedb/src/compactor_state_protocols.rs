@@ -164,6 +164,31 @@ impl CompactorStateWriter {
     ) -> Result<Self, SlateDBError> {
         let stored_manifest =
             StoredManifest::load(manifest_store.clone(), system_clock.clone()).await?;
+        Self::new_from_manifest(
+            stored_manifest,
+            compactions_store,
+            system_clock,
+            options,
+            rand,
+            expected_epoch,
+            writer_epoch,
+        )
+        .await
+    }
+
+    /// `new` from a manifest the caller holds (`StoredManifest::from_known`: the writer's, just
+    /// fenced) instead of a load. The compactor's epoch claim on it is conditional on its version,
+    /// so a manifest written since makes the claim conflict, refresh and claim again, as `new`'s
+    /// would after its load. `writer_epoch` as in `new_for_writer` (A120).
+    pub(crate) async fn new_from_manifest(
+        stored_manifest: StoredManifest,
+        compactions_store: Arc<CompactionsStore>,
+        system_clock: Arc<dyn SystemClock>,
+        options: &CompactorOptions,
+        rand: Arc<DbRand>,
+        expected_epoch: Option<u64>,
+        writer_epoch: Option<u64>,
+    ) -> Result<Self, SlateDBError> {
         let (manifest, mut compactions) = Self::fence(
             stored_manifest,
             compactions_store,
@@ -514,6 +539,91 @@ mod tests {
             "the winner's compactor keeps its epoch: {:?}",
             b_write.err()
         );
+    }
+
+    /// A compactor started from the writer's fenced manifest (`new_from_manifest`, patch 14 C3)
+    /// ends as one that reloads it when another opener's fence lands in between: opener A fences
+    /// as writer and keeps its manifest; opener B then fences as writer and starts its compactor;
+    /// then A's compactor starts. From the kept manifest (its epoch claim conflicts on B's newer
+    /// version and refreshes) or from a reload, the outcome, the stored writer and compactor
+    /// epochs and the compactions' epoch are the same.
+    #[tokio::test]
+    async fn test_a_fence_landing_before_the_compactors_claim_ends_as_after_a_reload() {
+        async fn started(from_known: bool) -> (bool, u64, u64, u64) {
+            let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let manifest_store = Arc::new(ManifestStore::new(
+                &Path::from(ROOT),
+                Arc::clone(&object_store),
+            ));
+            let compactions_store = Arc::new(CompactionsStore::new(
+                &Path::from(ROOT),
+                Arc::clone(&object_store),
+            ));
+            let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+            let options = CompactorOptions::default();
+            let rand = Arc::new(DbRand::new(7));
+            StoredManifest::create_new_db(
+                manifest_store.clone(),
+                ManifestCore::new(),
+                clock.clone(),
+            )
+            .await
+            .unwrap();
+            let writer = |store: Arc<ManifestStore>| {
+                let clock = clock.clone();
+                let timeout = options.manifest_update_timeout;
+                async move {
+                    let loaded = StoredManifest::load(store, clock.clone()).await.unwrap();
+                    FenceableManifest::init_writer(loaded, timeout, clock, None)
+                        .await
+                        .unwrap()
+                }
+            };
+            let a = writer(manifest_store.clone()).await;
+            let kept = a.prepare_dirty().unwrap();
+            let _b = writer(manifest_store.clone()).await;
+            let _b_compactor = CompactorStateWriter::new(
+                manifest_store.clone(),
+                compactions_store.clone(),
+                clock.clone(),
+                &options,
+                Arc::clone(&rand),
+                None,
+            )
+            .await
+            .unwrap();
+            let a_compactor = if from_known {
+                CompactorStateWriter::new_from_manifest(
+                    StoredManifest::from_known(manifest_store.clone(), kept, clock.clone()),
+                    compactions_store.clone(),
+                    clock.clone(),
+                    &options,
+                    rand,
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                CompactorStateWriter::new(
+                    manifest_store.clone(),
+                    compactions_store.clone(),
+                    clock.clone(),
+                    &options,
+                    rand,
+                    None,
+                )
+                .await
+            };
+            let latest = StoredManifest::load(manifest_store, clock).await.unwrap();
+            let compactions = compactions_store.read_latest_compactions().await.unwrap();
+            (
+                a_compactor.is_ok(),
+                latest.manifest().writer_epoch,
+                latest.manifest().compactor_epoch,
+                compactions.compactions.compactor_epoch,
+            )
+        }
+        assert_eq!(started(true).await, started(false).await);
     }
 
     #[test]

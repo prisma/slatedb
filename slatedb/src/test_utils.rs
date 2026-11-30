@@ -1794,6 +1794,7 @@ mod tests {
 #[derive(Clone, Debug)]
 pub(crate) enum RecordedCall {
     Get {
+        location: Path,
         head: bool,
         range: Option<GetRange>,
         kind: Option<TableStoreKind>,
@@ -1802,6 +1803,7 @@ pub(crate) enum RecordedCall {
         segment: Option<Bytes>,
     },
     Put {
+        location: Path,
         kind: Option<TableStoreKind>,
         sst_type: Option<SstType>,
         segment: Option<Bytes>,
@@ -1831,6 +1833,19 @@ impl RecordingObjectStore {
 
     pub(crate) fn clear(&self) {
         self.calls.lock().clear();
+    }
+
+    /// Each recorded GET and PUT in order: `("get", path)` or `("put", path)`.
+    pub(crate) fn gets_and_puts(&self) -> Vec<(&'static str, String)> {
+        self.calls
+            .lock()
+            .iter()
+            .filter_map(|c| match c {
+                RecordedCall::Get { location, .. } => Some(("get", location.to_string())),
+                RecordedCall::Put { location, .. } => Some(("put", location.to_string())),
+                RecordedCall::PutMultipart { .. } => None,
+            })
+            .collect()
     }
 
     pub(crate) fn get_kinds(&self, head: bool) -> Vec<Option<TableStoreKind>> {
@@ -1950,6 +1965,7 @@ impl ObjectStore for RecordingObjectStore {
     ) -> object_store::Result<GetResult> {
         let tag = ObjectStoreCallTag::from_extensions(&options.extensions);
         self.calls.lock().push(RecordedCall::Get {
+            location: location.clone(),
             head: options.head,
             range: options.range.clone(),
             kind: tag.as_ref().map(|t| t.kind),
@@ -1968,6 +1984,7 @@ impl ObjectStore for RecordingObjectStore {
     ) -> object_store::Result<PutResult> {
         let tag = ObjectStoreCallTag::from_extensions(&opts.extensions);
         self.calls.lock().push(RecordedCall::Put {
+            location: location.clone(),
             kind: tag.as_ref().map(|t| t.kind),
             sst_type: tag.as_ref().map(|t| t.sst_type),
             segment: tag.as_ref().and_then(|t| t.segment.clone()),

@@ -83,8 +83,8 @@ use crate::dispatcher::{MessageHandler, MessageHandlerExecutor, MessageTickerDef
 use crate::error::{Error, SlateDBError};
 use crate::format::sst::{validate_block_alignment, SsTableFormat};
 use crate::incremental_progress::IncrementalProgress;
-use crate::manifest::store::ManifestStore;
-use crate::manifest::{LsmTreeState, ManifestCore};
+use crate::manifest::store::{ManifestStore, StoredManifest};
+use crate::manifest::{LsmTreeState, Manifest, ManifestCore};
 use crate::merge_operator::MergeOperatorType;
 use crate::paths::PathResolver;
 use crate::tablestore::{TableStore, TableStoreKind};
@@ -94,6 +94,7 @@ use object_store::ObjectStore;
 use slatedb_common::clock::SystemClock;
 use slatedb_common::metrics::{GaugeFn, MetricsRecorderHelper};
 use slatedb_common::DbRand;
+use slatedb_txn_obj::DirtyObject;
 
 pub use crate::compactor_state::{
     Compaction, CompactionSpec, CompactionStatus, CompactorState, SourceId,
@@ -423,6 +424,7 @@ impl Compactor {
             self.recorder.clone(),
             self.expected_epoch,
             None,
+            None,
         )
         .await?;
 
@@ -652,17 +654,38 @@ impl CompactorEventHandler {
         recorder: MetricsRecorderHelper,
         expected_epoch: Option<u64>,
         writer_epoch: Option<u64>,
+        known_manifest: Option<DirtyObject<Manifest>>,
     ) -> Result<Self, SlateDBError> {
-        let state_writer = CompactorStateWriter::new_for_writer(
-            manifest_store,
-            compactions_store,
-            system_clock.clone(),
-            options.as_ref(),
-            rand.clone(),
-            expected_epoch,
-            writer_epoch,
-        )
-        .await?;
+        // The writer's manifest, just fenced (`Db::build`), saves the compactor's reload of it: the
+        // epoch claim on it is conditional on its version, so a manifest written since makes the
+        // claim conflict and refresh, as after a load (`CompactorStateWriter::new_from_manifest`).
+        // The writer epoch's check (A120) holds on either path.
+        let state_writer = match known_manifest {
+            Some(known) => {
+                CompactorStateWriter::new_from_manifest(
+                    StoredManifest::from_known(manifest_store, known, system_clock.clone()),
+                    compactions_store,
+                    system_clock.clone(),
+                    options.as_ref(),
+                    rand.clone(),
+                    expected_epoch,
+                    writer_epoch,
+                )
+                .await?
+            }
+            None => {
+                CompactorStateWriter::new_for_writer(
+                    manifest_store,
+                    compactions_store,
+                    system_clock.clone(),
+                    options.as_ref(),
+                    rand.clone(),
+                    expected_epoch,
+                    writer_epoch,
+                )
+                .await?
+            }
+        };
         let compactor_epoch = state_writer.state.manifest().value.compactor_epoch;
         stats.compactor_epoch.set(compactor_epoch as i64);
         Ok(Self {
@@ -5258,6 +5281,7 @@ mod tests {
                 MetricsRecorderHelper::noop(),
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5330,6 +5354,7 @@ mod tests {
                 compactor_stats.clone(),
                 system_clock.clone(),
                 recorder.clone(),
+                None,
                 None,
                 None,
             )
@@ -6312,6 +6337,7 @@ mod tests {
             compactor_stats,
             system_clock,
             recorder,
+            None,
             None,
             None,
         )
