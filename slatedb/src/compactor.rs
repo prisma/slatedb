@@ -422,6 +422,7 @@ impl Compactor {
             self.system_clock.clone(),
             self.recorder.clone(),
             self.expected_epoch,
+            None,
         )
         .await?;
 
@@ -650,14 +651,16 @@ impl CompactorEventHandler {
         system_clock: Arc<dyn SystemClock>,
         recorder: MetricsRecorderHelper,
         expected_epoch: Option<u64>,
+        writer_epoch: Option<u64>,
     ) -> Result<Self, SlateDBError> {
-        let state_writer = CompactorStateWriter::new(
+        let state_writer = CompactorStateWriter::new_for_writer(
             manifest_store,
             compactions_store,
             system_clock.clone(),
             options.as_ref(),
             rand.clone(),
             expected_epoch,
+            writer_epoch,
         )
         .await?;
         let compactor_epoch = state_writer.state.manifest().value.compactor_epoch;
@@ -5254,6 +5257,7 @@ mod tests {
                 Arc::new(DefaultSystemClock::new()),
                 MetricsRecorderHelper::noop(),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -5326,6 +5330,7 @@ mod tests {
                 compactor_stats.clone(),
                 system_clock.clone(),
                 recorder.clone(),
+                None,
                 None,
             )
             .await
@@ -6307,6 +6312,7 @@ mod tests {
             compactor_stats,
             system_clock,
             recorder,
+            None,
             None,
         )
         .await
