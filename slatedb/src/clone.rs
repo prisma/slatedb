@@ -342,47 +342,66 @@ async fn create_clone_manifest<R: RangeBounds<Bytes> + Clone>(
         SlateDBError::from(std::io::Error::other("oops"))
     ));
 
-    // Ensure all external databases contain the final checkpoint.
+    // Ensure all external databases contain the final checkpoint. Each database's manifest is
+    // loaded and, where the checkpoint is missing, written; the databases are visited
+    // concurrently, so a clone of a long lineage pays one database's round trips rather than
+    // the sum of them. Entries naming one path (one ancestor projected into two sources) are
+    // visited in turn by the same task, so no two writers race one manifest.
+    let mut by_path: Vec<(String, Vec<(Uuid, Uuid)>)> = Vec::new();
     for external_db in &clone_manifest.manifest().external_dbs {
         let Some(final_checkpoint_id) = external_db.final_checkpoint_id else {
             // If the final checkpoint id is not set, we can skip this check
             continue;
         };
+        let checkpoint = (final_checkpoint_id, external_db.source_checkpoint_id);
+        match by_path
+            .iter_mut()
+            .find(|(path, _)| *path == external_db.path)
+        {
+            Some((_, checkpoints)) => checkpoints.push(checkpoint),
+            None => by_path.push((external_db.path.clone(), vec![checkpoint])),
+        }
+    }
+    let visits = by_path.into_iter().map(|(path, checkpoints)| {
         let external_db_manifest_store = source_specs
             .iter()
-            .find(|p| p.path.to_string() == external_db.path)
+            .find(|p| p.path.to_string() == path)
             .map(|p| Arc::new(ManifestStore::new(&p.path, object_store.clone())))
             .unwrap_or_else(|| {
                 Arc::new(ManifestStore::new(
-                    &external_db.path.clone().into(),
+                    &path.clone().into(),
                     object_store.clone(),
                 ))
             });
-
-        let mut external_db_manifest = match loaded.remove(&external_db.path) {
-            Some(manifest) => manifest,
-            None => {
-                load_initialized_manifest(external_db_manifest_store, system_clock.clone()).await?
+        let preloaded = loaded.remove(&path);
+        let system_clock = system_clock.clone();
+        async move {
+            let mut external_db_manifest = match preloaded {
+                Some(manifest) => manifest,
+                None => load_initialized_manifest(external_db_manifest_store, system_clock).await?,
+            };
+            for (final_checkpoint_id, source_checkpoint_id) in checkpoints {
+                if external_db_manifest
+                    .db_state()
+                    .find_checkpoint(final_checkpoint_id)
+                    .is_none()
+                {
+                    external_db_manifest
+                        .write_checkpoint(
+                            final_checkpoint_id,
+                            &CheckpointOptions {
+                                lifetime: None,
+                                source: Some(source_checkpoint_id),
+                                name: None,
+                            },
+                        )
+                        .await?;
+                }
             }
-        };
-
-        if external_db_manifest
-            .db_state()
-            .find_checkpoint(final_checkpoint_id)
-            .is_none()
-        {
-            external_db_manifest
-                .write_checkpoint(
-                    final_checkpoint_id,
-                    &CheckpointOptions {
-                        lifetime: None,
-                        source: Some(external_db.source_checkpoint_id),
-                        name: None,
-                    },
-                )
-                .await?;
+            Ok::<(), SlateDBError>(())
         }
-    }
+    });
+    futures::future::try_join_all(visits).await?;
 
     Ok(CreateCloneManifestResult {
         clone_manifest,
@@ -1340,6 +1359,203 @@ mod tests {
         test_utils::assert_ranged_db_scan(&table, .., IterationOrder::Ascending, &mut db_iter)
             .await;
         reader.close().await.unwrap();
+    }
+
+    /// A store that holds each manifest GET of a `watched` database for 30 ms and records how many
+    /// of those databases had one in flight at once (`most`).
+    #[derive(Debug)]
+    struct OverlapStore {
+        inner: Arc<dyn ObjectStore>,
+        watched: Vec<String>,
+        // (in-flight manifest GETs per watched database, the most databases at once)
+        state: std::sync::Mutex<(Vec<usize>, usize)>,
+    }
+
+    impl std::fmt::Display for OverlapStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "OverlapStore({})", self.inner)
+        }
+    }
+
+    impl OverlapStore {
+        fn most(&self) -> usize {
+            self.state.lock().unwrap().1
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for OverlapStore {
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let watched = (!options.head)
+                .then(|| {
+                    self.watched
+                        .iter()
+                        .position(|w| location.as_ref().starts_with(w.as_str()))
+                })
+                .flatten();
+            let Some(db) = watched else {
+                return self.inner.get_opts(location, options).await;
+            };
+            {
+                let mut state = self.state.lock().unwrap();
+                state.0[db] += 1;
+                let loading = state.0.iter().filter(|n| **n > 0).count();
+                state.1 = state.1.max(loading);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let result = self.inner.get_opts(location, options).await;
+            self.state.lock().unwrap().0[db] -= 1;
+            result
+        }
+
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list_with_offset(prefix, offset)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::RenameOptions,
+        ) -> object_store::Result<()> {
+            self.inner.rename_opts(from, to, options).await
+        }
+    }
+
+    // A clone visits each external database it names: it loads the database's manifest and
+    // writes the final checkpoint where it is missing. It visits them concurrently, so a clone
+    // of a long lineage pays one database's round trips rather than the sum of them. Three
+    // generations, each owning a table, are cloned once more: the two ancestors the third
+    // inherits (gen0 and gen1) have their manifests loading at once, which a clone visiting
+    // one database at a time never does.
+    #[tokio::test]
+    async fn should_visit_external_dbs_concurrently() {
+        let mut rng = rng::new_test_rng(None);
+        let table = sample::table(&mut rng, 100, 10);
+        let overlap = Arc::new(OverlapStore {
+            inner: Arc::new(InMemory::new()),
+            watched: vec![
+                "tmp/test_gen0/manifest/".to_string(),
+                "tmp/test_gen1/manifest/".to_string(),
+            ],
+            state: std::sync::Mutex::new((vec![0, 0], 0)),
+        });
+        let object_store: Arc<dyn ObjectStore> = overlap.clone();
+        let system_clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+        let rand = Arc::new(DbRand::default());
+        let paths = ["/tmp/test_gen0", "/tmp/test_gen1", "/tmp/test_gen2"].map(Path::from);
+        for (i, path) in paths.iter().enumerate() {
+            if i > 0 {
+                create_clone(
+                    path.clone(),
+                    paths[i - 1].clone(),
+                    object_store.clone(),
+                    object_store.clone(),
+                    None,
+                    Arc::new(FailPointRegistry::new()),
+                    system_clock.clone(),
+                    rand.clone(),
+                )
+                .await
+                .unwrap();
+            }
+            let db = Db::open(path.clone(), object_store.clone()).await.unwrap();
+            test_utils::seed_database(&db, &table, false).await.unwrap();
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        }
+
+        *overlap.state.lock().unwrap() = (vec![0, 0], 0);
+        let clone_path = Path::from("/tmp/test_gen3");
+        create_clone(
+            clone_path.clone(),
+            paths[2].clone(),
+            object_store.clone(),
+            object_store.clone(),
+            None,
+            Arc::new(FailPointRegistry::new()),
+            system_clock.clone(),
+            rand.clone(),
+        )
+        .await
+        .unwrap();
+
+        let clone = ManifestStore::new(&clone_path, object_store.clone())
+            .read_latest_manifest()
+            .await
+            .unwrap()
+            .manifest;
+        assert_eq!(
+            clone.external_dbs.len(),
+            3,
+            "the clone names three generations"
+        );
+        assert_eq!(
+            overlap.most(),
+            2,
+            "gen0's and gen1's manifests load at once"
+        );
     }
 
     // A clone lists every ancestor it inherits. Once compaction has re-localized all of an
