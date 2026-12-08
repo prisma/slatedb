@@ -851,6 +851,7 @@ impl Admin {
             source,
             self.retrying_store(ObjectStoreType::Main),
         )
+        .with_system_clock(self.system_clock.clone())
         .with_wal_admin(self.wal_admin.clone())
     }
 

@@ -192,7 +192,13 @@ async fn write_seed(
         TableStoreKind::Main,
         BlockCachePolicy::default(),
     ));
-    let id = SsTableId::from(rand.rng().gen_ulid(system_clock.as_ref()));
+    let mut ulid = rand.rng().gen_ulid(system_clock.as_ref());
+    if let Some(watermark) = core.max_l0_ulid_timestamp_across_trees() {
+        if ulid.timestamp_ms() < watermark.timestamp_ms() {
+            ulid = ulid::Ulid::from_parts(watermark.timestamp_ms(), ulid.random());
+        }
+    }
+    let id = SsTableId::from(ulid);
     let mut writer = table_store.table_writer(id, None);
     let mut seq = core.last_l0_seq;
     for (key, value) in rows {
@@ -3844,5 +3850,107 @@ mod tests {
             other => panic!("expected InvalidCloneSourceWithWal, got {other:?}"),
         }
         db.close().await.unwrap();
+    }
+
+    /// A seeded clone whose system clock runs behind the source's newest L0 ULID
+    /// clamps the seed SST's ULID timestamp to the source L0 watermark so
+    /// `l0_ulid_cutoff` never rejects the clone with `InvalidClockTick`, and
+    /// `Admin::create_clone_builder_from_source` forwards `Admin`'s `system_clock`.
+    #[tokio::test]
+    async fn should_clamp_seed_ulid_when_clock_lags_and_forward_admin_clock() {
+        let object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let parent_path = Path::from("/tmp/test_seed_clock_parent");
+        let source_clock = Arc::new(slatedb_common::clock::MockSystemClock::with_time(10_000));
+        let db = Db::builder(parent_path.clone(), object_store.clone())
+            .with_system_clock(source_clock)
+            .build()
+            .await
+            .unwrap();
+        db.put(b"a1", b"parent-v1").await.unwrap();
+        db.flush().await.unwrap();
+        let ckpt = db
+            .create_checkpoint(CheckpointScope::All, &CheckpointOptions::default())
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        // 1. Lagging clock via CloneBuilder (1_000 ms < 10_000 ms watermark):
+        //    clamped to 10_000 ms so l0_ulid_cutoff accepts it.
+        let lag_path = Path::from("/tmp/test_seed_clock_lag_clone");
+        let lagging_clock = Arc::new(slatedb_common::clock::MockSystemClock::with_time(1_000));
+        crate::db::builder::CloneBuilder::new(
+            lag_path.clone(),
+            CloneSourceSpec::with_checkpoint(parent_path.clone(), ckpt.id),
+            object_store.clone(),
+        )
+        .with_system_clock(lagging_clock)
+        .with_initial_rows(vec![row(b"s1", b"seed-lag")])
+        .build()
+        .await
+        .expect("seeded clone succeeds even when clock lags source L0 watermark");
+        let lag_db = Db::builder(lag_path, object_store.clone())
+            .with_system_clock(Arc::new(slatedb_common::clock::MockSystemClock::with_time(
+                10_000,
+            )))
+            .build()
+            .await
+            .unwrap();
+        let seed_ts = lag_db
+            .manifest()
+            .l0()
+            .front()
+            .expect("seed L0 table")
+            .sst
+            .id
+            .value()
+            .timestamp_ms();
+        assert_eq!(seed_ts, 10_000, "seed ULID timestamp clamped to watermark");
+        assert_eq!(
+            all_rows(&lag_db).await,
+            vec![row(b"a1", b"parent-v1"), row(b"s1", b"seed-lag")]
+        );
+        lag_db.close().await.unwrap();
+
+        // 2. Admin::create_clone_builder_from_source forwards Admin's system_clock:
+        //    a mock clock at 50_000 ms mints the seed ULID at 50_000 ms (not wall clock).
+        let admin_path = Path::from("/tmp/test_seed_clock_admin_clone");
+        let admin_clock = Arc::new(slatedb_common::clock::MockSystemClock::with_time(50_000));
+        let admin = crate::admin::AdminBuilder::new(admin_path.clone(), object_store.clone())
+            .with_system_clock(admin_clock)
+            .build();
+        admin
+            .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint(
+                parent_path,
+                ckpt.id,
+            ))
+            .with_initial_rows(vec![row(b"s2", b"seed-admin")])
+            .build()
+            .await
+            .expect("admin seeded clone succeeds");
+        let admin_db = Db::builder(admin_path, object_store)
+            .with_system_clock(Arc::new(slatedb_common::clock::MockSystemClock::with_time(
+                50_000,
+            )))
+            .build()
+            .await
+            .unwrap();
+        let admin_seed_ts = admin_db
+            .manifest()
+            .l0()
+            .front()
+            .expect("seed L0 table")
+            .sst
+            .id
+            .value()
+            .timestamp_ms();
+        assert_eq!(
+            admin_seed_ts, 50_000,
+            "Admin::create_clone_builder_from_source forwards Admin's system_clock"
+        );
+        assert_eq!(
+            all_rows(&admin_db).await,
+            vec![row(b"a1", b"parent-v1"), row(b"s2", b"seed-admin")]
+        );
+        admin_db.close().await.unwrap();
     }
 }
